@@ -23,4 +23,4 @@ jobs:
       - name: Check Crystal and shell syntax
         run: |
           bash -n build-game
-          crystal eval 'require "compiler/crystal/syntax"; Dir.glob("src/**/*.cr").sort.each { |f| Crystal::Parser.parse(File.read(f), f) }'
+          crystal eval 'require "compiler/crystal/syntax"; Dir.glob("src/**/*.cr").sort.each { |f| Crystal::Parser.parse(File.read(f)) }'
