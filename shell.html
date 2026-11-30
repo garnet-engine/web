@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>
+  :root { --bg: #14110f; --ink: #f6e7c8; --accent: #f2b233; --muted: #a8977a; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); overflow: hidden;
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #canvas { display: block; width: 100vw; height: 100vh; object-fit: contain; outline: none; }
+  #status { position: fixed; inset: 0; display: grid; place-content: center; gap: 14px; text-align: center;
+    background: var(--bg); }
+  #status h1 { margin: 0; font-size: clamp(32px, 7vw, 72px); letter-spacing: .02em; color: var(--accent);
+    font-weight: 900; text-transform: uppercase; }
+  #bar { width: min(420px, 80vw); height: 8px; border-radius: 4px; background: #2c2520; overflow: hidden; }
+  #bar div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+  #message { color: var(--muted); min-height: 1.4em; }
+  #status.error #message { color: #ff8a73; white-space: pre-wrap; max-width: 80vw; }
+  #status.hidden { display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">
+  <h1>{{TITLE}}</h1>
+  <div id="bar"><div></div></div>
+  <div id="message">Loading…</div>
+</div>
+<script>
+  const status = document.getElementById("status");
+  const bar = document.querySelector("#bar div");
+  const message = document.getElementById("message");
+  function fail(text) {
+    status.classList.remove("hidden");
+    status.classList.add("error");
+    message.textContent = Module.raised ? `${Module.raised}\n\n(${text})` : text;
+  }
+  var Module = {
+    canvas: document.getElementById("canvas"),
+    print: (text) => console.log(text),
+    // Query parameters named in upper case become environment variables, so
+    // ?JEEPNEY_AUTOPLAY=1 works like the desktop variable. ?gcstats logs each
+    // collection (GC_PRINT_STATS).
+    preRun: [() => {
+      for (const [key, value] of new URLSearchParams(location.search)) {
+        if (/^[A-Z][A-Z0-9_]*$/.test(key)) ENV[key] = value || "1";
+      }
+      if (new URLSearchParams(location.search).has("gcstats")) ENV.GC_PRINT_STATS = "1";
+    }],
+    // Crystal's raise prints "EXITING: Attempting to raise:" and the exception
+    // before aborting; keep it to show with the error.
+    printErr(text) {
+      console.warn(text);
+      if (/Attempting to raise/.test(text)) Module.raised = "";
+      else if (Module.raised === "" && text.trim()) Module.raised = text.trim();
+    },
+    setStatus(text) {
+      const m = text.match(/\((\d+(?:\.\d+)?)\/(\d+)\)/);
+      if (m) bar.style.width = (100 * m[1] / m[2]).toFixed(1) + "%";
+      if (text) message.textContent = text.replace(/\(.*\)/, "").trim() || "Loading…";
+    },
+    monitorRunDependencies(left) {
+      if (left === 0) message.textContent = "Starting…";
+    },
+    onRuntimeInitialized() {
+      status.classList.add("hidden");
+      Module.canvas.focus();
+    },
+    onAbort(what) { fail("The game stopped: " + what); },
+  };
+  window.addEventListener("error", (e) => {
+    console.error(e.error && e.error.stack ? e.error.stack : e.message);
+    fail(String(e.message || e));
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const reason = e.reason;
+    console.error(reason && reason.stack ? reason.stack : String(reason));
+    fail(String(reason && reason.message || reason));
+  });
+  // Browsers start Web Audio only after a user gesture, and keys only reach
+  // the game while the page has focus.
+  window.addEventListener("pointerdown", () => Module.canvas.focus());
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

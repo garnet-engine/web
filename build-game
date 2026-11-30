@@ -1,0 +1,182 @@
+#!/bin/bash
+# Builds a Garnet game for web browsers (WebGL2, Web Audio, keyboard and
+# standard-mapped gamepads). See web/README.md.
+#
+#   web/build-game [options] ENTRY.cr OUTPUT_DIR
+#
+# Options:
+#   --debug              unoptimized, faster to build
+#   --title TEXT         page title (default: the entry file's name)
+#   --preload SRC@DEST   bundle a file or directory at DEST in the virtual file
+#                        system (repeatable); the game reads it with File as usual
+#   --shell FILE         custom Emscripten shell page instead of web/shell.html
+#   --crystal-flag FLAG  extra `crystal build` flag (repeatable)
+#
+# Environment: GARNET_WEB_GC_TRACE=1 / GARNET_WEB_GC_DEBUG=1 build diagnostic
+# variants (see web/native/runtime.c); GARNET_WEB_CFLAGS adds emcc flags.
+#
+# Needs Crystal, Emscripten (`brew install emscripten`), CMake, Rust and curl.
+# Serve OUTPUT_DIR over HTTP (python3 -m http.server -d OUTPUT_DIR 8000).
+set -eu
+web="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$web/.." && pwd)"
+work="$web/build"
+
+release=1
+title=""
+shell="$web/shell.html"
+preloads=()
+extra_crystal=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --debug) release=0; shift ;;
+    --title) title="$2"; shift 2 ;;
+    --preload) preloads+=(--preload-file "$2"); shift 2 ;;
+    --shell) shell="$2"; shift 2 ;;
+    --crystal-flag) extra_crystal+=("$2"); shift 2 ;;
+    -*) echo "Unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[[ $# -eq 2 ]] || { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+entry="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+out="$2"
+name="$(basename "$entry" .cr)"
+title="${title:-$name}"
+mkdir -p "$work/src" "$out"
+
+fetch() { # url dir
+  if [[ ! -d "$work/src/$2" ]]; then
+    curl -sfL "$1" | tar -xJ -C "$work/src" 2>/dev/null || curl -sfL "$1" | tar -xz -C "$work/src"
+  fi
+}
+
+# --- Boehm GC ---------------------------------------------------------------
+# Same release as build-ios. Two wasm-specific changes:
+# - Stack clearing recurses until the linear-memory stack pointer passes a
+#   limit, but wasm calls mostly use the engine's own stack, so it overflows;
+#   ALWAYS_SMALL_CLEAR_STACK avoids that.
+# - Hidden pointers: ~p is a plausible heap address on wasm32, so finalizer and
+#   weak-reference tables pinned unrelated objects. XOR the top bit instead;
+#   native/runtime.c keeps the heap where that never lands.
+gc_upstream="${GARNET_WEB_GC_SOURCE:-${GARNET_IOS_GC_SOURCE:-/tmp/bdwgc-v8.2.12}}"
+if [[ ! -d "$gc_upstream" ]]; then
+  git clone --quiet --depth 1 --branch v8.2.12 https://github.com/ivmai/bdwgc.git "$gc_upstream"
+fi
+gc_source="$work/bdwgc"
+if [[ ! -f "$gc_source/include/gc.h" ]]; then
+  rm -rf "$gc_source" && cp -R "$gc_upstream" "$gc_source"
+  sed -i '' 's|#define GC_HIDE_POINTER(p) (~(GC_hidden_pointer)(p))|#define GC_HIDE_POINTER(p) ((GC_hidden_pointer)(p) ^ (GC_hidden_pointer)0x80000000u)|' "$gc_source/include/gc.h"
+  grep -q '0x80000000u' "$gc_source/include/gc.h" || { echo "Could not patch GC_HIDE_POINTER" >&2; exit 1; }
+  rm -f "$work/libgc.a" "$work/libgc-debug.a"
+fi
+gc_flags=(-DALL_INTERIOR_POINTERS -DALWAYS_SMALL_CLEAR_STACK -DGC_DISABLE_INCREMENTAL -DNO_EXECUTE_PERMISSION)
+if [[ ! -f "$work/libgc.a" ]]; then
+  emcc -O2 -c "$gc_source/extra/gc.c" -I"$gc_source/include" "${gc_flags[@]}" -o "$work/gc.o"
+  emar rcs "$work/libgc.a" "$work/gc.o"
+fi
+gc_lib="$work/libgc.a"
+if [[ "${GARNET_WEB_GC_DEBUG:-}" == 1 ]]; then
+  gc_lib="$work/libgc-debug.a"
+  if [[ ! -f "$gc_lib" ]]; then
+    emcc -O2 -c "$gc_source/extra/gc.c" -I"$gc_source/include" "${gc_flags[@]}" \
+      -DKEEP_BACK_PTRS -DDBG_HDRS_ALL -o "$work/gc-debug.o"
+    emar rcs "$gc_lib" "$work/gc-debug.o"
+  fi
+fi
+
+# --- Engine native libraries -------------------------------------------------
+# HarfBuzz: Emscripten's port (3.2) predates APIs the text shard uses.
+fetch https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz harfbuzz-15.2.0
+if [[ ! -f "$work/libharfbuzz.a" || "$work/src/harfbuzz-15.2.0" -nt "$work/libharfbuzz.a" ]]; then
+  em++ -O2 -c "$work/src/harfbuzz-15.2.0/src/harfbuzz.cc" -DHB_NO_MT -fno-exceptions -fno-rtti -o "$work/harfbuzz.o"
+  emar rcs "$work/libharfbuzz.a" "$work/harfbuzz.o"
+fi
+
+# PCRE2 for Crystal's Regex, without the JIT.
+fetch https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz pcre2-10.44
+if [[ ! -f "$work/pcre2/libpcre2-8.a" ]]; then
+  emcmake cmake -S "$work/src/pcre2-10.44" -B "$work/pcre2" -DCMAKE_BUILD_TYPE=Release -DPCRE2_SUPPORT_JIT=OFF \
+    -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF >/dev/null 2>&1
+  cmake --build "$work/pcre2" --parallel 6 >/dev/null
+fi
+
+# Audio (miniaudio's Web Audio backend) and Box2D bridges.
+for lib in audio physics; do
+  if [[ ! -f "$work/$lib/libgarnet-$lib.a" || "$root/$lib/native/bridge.c" -nt "$work/$lib/libgarnet-$lib.a" ]]; then
+    emcmake cmake -S "$root/$lib/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release >/dev/null 2>&1
+    cmake --build "$work/$lib" --parallel 6 >/dev/null 2>&1
+  fi
+done
+
+# Rapier.
+rustup target add wasm32-unknown-emscripten >/dev/null 2>&1 || true
+cargo build --quiet --locked --release --target wasm32-unknown-emscripten \
+  --manifest-path "$root/physics3d/native/Cargo.toml" --target-dir "$work/rapier"
+
+# --- Crystal ------------------------------------------------------------------
+# A prelude that keeps Boehm on wasm32 (the stock one uses gc/none there) and
+# loads the Emscripten bridge in src/garnet-web.cr.
+stdlib="$(crystal env CRYSTAL_PATH | tr ':' '\n' | grep -v '^lib$' | tail -1)"
+mkdir -p "$work/prelude"
+sed 's|^require "gc"$|require "./garnet_web_gc"|' "$stdlib/prelude.cr" > "$work/prelude/garnet_web_prelude.cr"
+echo 'require "garnet-web"' >> "$work/prelude/garnet_web_prelude.cr"
+sed 's/flag?(:gc_none) || flag?(:wasm32)/flag?(:gc_none)/' "$stdlib/gc.cr" > "$work/prelude/garnet_web_gc.cr"
+# The hash seed is random static data that never changes, so on wasm32 its
+# words pinned whatever object happened to sit at those addresses forever.
+# Keep them at or above 0xF0000000, outside the heap, before any hash exists.
+mkdir -p "$work/prelude/crystal"
+sed 's|^  Crystal::System::Random.random_bytes(@@seed.to_slice.to_unsafe_bytes)$|&\
+  @@seed[0] \|= 0xF000_0000_F000_0000_u64\
+  @@seed[1] \|= 0xF000_0000_F000_0000_u64|' "$stdlib/crystal/hasher.cr" > "$work/prelude/crystal/hasher.cr"
+grep -q "0xF000_0000_F000_0000_u64" "$work/prelude/crystal/hasher.cr" || { echo "Could not patch the hash seed" >&2; exit 1; }
+
+crystal_path="$work/prelude:$(crystal env CRYSTAL_PATH)"
+for shard in "$root"/*/src "$root"/ecs/lib/bisect/src; do crystal_path="$crystal_path:$shard"; done
+export CRYSTAL_PATH="$crystal_path"
+export CRYSTAL_CACHE_DIR="${CRYSTAL_CACHE_DIR:-${TMPDIR:-/tmp}/garnet-web-crystal}"
+
+crystal_flags=(${extra_crystal[@]+"${extra_crystal[@]}"})
+emcc_flags=(-O0 -g2)
+debug_cflag=-UGARNET_WEB_GC_DEBUG
+trace_cflag=-UGARNET_WEB_GC_TRACE
+if [[ "${GARNET_WEB_GC_DEBUG:-}" == 1 ]]; then
+  crystal_flags+=(-Dgarnet_web_gc_debug)
+  debug_cflag=-DGARNET_WEB_GC_DEBUG
+fi
+if [[ "${GARNET_WEB_GC_TRACE:-}" == 1 ]]; then
+  crystal_flags+=(-Dgarnet_web_gc_trace)
+  trace_cflag=-DGARNET_WEB_GC_TRACE
+fi
+if [[ $release == 1 ]]; then
+  crystal_flags+=(--release)
+  # --spill-pointers finds the stack pointer global by name.
+  emcc_flags=(-O3 --profiling-funcs)
+fi
+
+object="$work/game-$name"
+rm -f "$object.wasm"
+crystal build "$entry" --cross-compile --target wasm32-unknown-wasi --prelude=garnet_web_prelude \
+  ${crystal_flags[@]+"${crystal_flags[@]}"} -o "$object" 2>&1 |
+  grep -v "^Warning: positional\|event_loop/wasi.cr\|def open(filename\|^ *^-*$\|total of 1 warnings\|^$\|^wasm-ld " || true
+[[ -f "$object.wasm" ]] || { echo "Crystal build failed" >&2; exit 1; }
+
+# --- Link -----------------------------------------------------------------------
+# --flatten and --spill-pointers copy pointer-sized locals to the linear-memory
+# stack around calls, so the conservative collector can see every root.
+sed "s|{{TITLE}}|$title|g" "$shell" > "$work/shell-$name.html"
+rm -f "$out/index.wasm"
+emcc "${emcc_flags[@]}" "$object.wasm" "$web/native/runtime.c" -I"$gc_source/include" \
+  "$work/audio/libgarnet-audio.a" "$work/physics/libgarnet-physics.a" "$work/physics/vendor/box2d/src/libbox2d.a" \
+  "$work/rapier/wasm32-unknown-emscripten/release/libgarnet_physics3d.a" \
+  "$work/libharfbuzz.a" "$work/pcre2/libpcre2-8.a" "$gc_lib" \
+  "$debug_cflag" "$trace_cflag" ${GARNET_WEB_CFLAGS:-} \
+  -Wl,--wrap=sbrk -sBINARYEN_EXTRA_PASSES=--flatten,--spill-pointers,-O1 \
+  -sUSE_GLFW=3 -sUSE_ZLIB=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sGL_ENABLE_GET_PROC_ADDRESS \
+  -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=3008MB -sSTACK_SIZE=16MB -sENVIRONMENT=web \
+  ${preloads[@]+"${preloads[@]}"} --shell-file "$work/shell-$name.html" -o "$out/index.html" \
+  > "$work/link-$name.log" 2>&1 && linked=1 || linked=0
+grep -v "^cache:INFO\|function signature mismatch: GC_set_stackbottom\|^>>> defined as" "$work/link-$name.log" || true
+# emcc leaves the unoptimized index.wasm behind when wasm-opt fails.
+[[ $linked == 1 ]] || { rm -f "$out/index.wasm"; echo "Link failed" >&2; exit 1; }
+echo "Built $out (serve it over HTTP)"
