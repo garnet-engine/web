@@ -197,7 +197,7 @@ module Crystal::System::Dir
     name = LibGarnetDir.next_entry(dir, out type)
     if name.null?
       raise ::File::Error.from_errno("Error reading directory entries", file: path) unless Errno.value.none?
-      return nil
+      return
     end
     # type: 1 directory, 0 other, -1 unknown or a symbolic link.
     Entry.new(String.new(name), type == 1 ? true : (type == 0 ? false : nil), false)
