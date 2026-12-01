@@ -60,8 +60,18 @@ fetch() { # url dir
 #   weak-reference tables pinned unrelated objects. XOR the top bit instead;
 #   native/runtime.c keeps the heap where that never lands.
 gc_upstream="${GARNET_WEB_GC_SOURCE:-${GARNET_IOS_GC_SOURCE:-/tmp/bdwgc-v8.2.12}}"
-if [[ ! -d "$gc_upstream" ]]; then
-  git clone --quiet --depth 1 --branch v8.2.12 https://github.com/ivmai/bdwgc.git "$gc_upstream"
+if [[ ! -f "$gc_upstream/CMakeLists.txt" ]]; then
+  if [[ -n "${GARNET_WEB_GC_SOURCE:-${GARNET_IOS_GC_SOURCE:-}}" ]]; then
+    echo "$gc_upstream (GARNET_WEB_GC_SOURCE / GARNET_IOS_GC_SOURCE) is not a bdwgc source tree" >&2
+    exit 1
+  fi
+  # Clone beside the default location and swap it in, replacing any
+  # incomplete leftover from an interrupted run.
+  partial=$(mktemp -d "$gc_upstream.XXXXXX")
+  git clone --quiet --depth 1 --branch v8.2.12 https://github.com/ivmai/bdwgc.git "$partial/bdwgc"
+  rm -rf "$gc_upstream"
+  mv "$partial/bdwgc" "$gc_upstream"
+  rmdir "$partial"
 fi
 gc_source="$work/bdwgc"
 if [[ ! -f "$gc_source/include/gc.h" ]]; then

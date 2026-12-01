@@ -4,6 +4,7 @@
 // This file provides the wasi-libc entry points Crystal expects, converts the
 // structures whose layouts differ, drives the browser frame loop and decides
 // when the Boehm collector may run.
+#include <dirent.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <malloc.h>
@@ -31,6 +32,22 @@ int __main_void(void) { return 0; }
 void __wasm_call_dtors(void) {}
 
 void garnet_wasi_proc_exit(int code) { __wasi_proc_exit(code); }
+
+// Directory listing over Emscripten's POSIX file system (Crystal's WASI
+// directories need preopens Emscripten lacks). *type* is 1 for a directory,
+// 0 for anything else and -1 when unknown or a symbolic link.
+void *garnet_dir_open(const char *path) { return opendir(path); }
+
+const char *garnet_dir_next(void *dir, int *type) {
+  struct dirent *entry = readdir((DIR *)dir);
+  if (!entry) return NULL;
+  *type = entry->d_type == DT_DIR ? 1 : (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK) ? -1 : 0;
+  return entry->d_name;
+}
+
+void garnet_dir_rewind(void *dir) { rewinddir((DIR *)dir); }
+
+int garnet_dir_close(void *dir) { return closedir((DIR *)dir); }
 
 int garnet_wasi_random_get(uint8_t *buf, uint32_t len) {
   return __wasi_random_get(buf, len);
