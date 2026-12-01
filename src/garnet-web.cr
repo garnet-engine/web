@@ -174,6 +174,48 @@ class Crystal::EventLoop::Wasi
   end
 end
 
+lib LibGarnetDir
+  fun open = garnet_dir_open(path : UInt8*) : Void*
+  fun next_entry = garnet_dir_next(dir : Void*, type : Int32*) : UInt8*
+  fun rewind = garnet_dir_rewind(dir : Void*) : Void
+  fun close = garnet_dir_close(dir : Void*) : Int32
+end
+
+# Crystal's WASI directories open paths relative to WASI preopens and read
+# them with `fd_readdir`. Emscripten's file system has neither (and imports
+# `__wasi_fd_close` from a module the linker rejects), so list directories
+# with its POSIX `opendir`/`readdir` through runtime.c instead.
+module Crystal::System::Dir
+  def self.open(path : String) : Void*
+    dir = LibGarnetDir.open(path.check_no_null_byte)
+    raise ::File::Error.from_errno("Error opening directory", file: path) if dir.null?
+    dir
+  end
+
+  def self.next_entry(dir : Void*, path) : Entry?
+    Errno.value = Errno::NONE
+    name = LibGarnetDir.next_entry(dir, out type)
+    if name.null?
+      raise ::File::Error.from_errno("Error reading directory entries", file: path) unless Errno.value.none?
+      return
+    end
+    # type: 1 directory, 0 other, -1 unknown or a symbolic link.
+    Entry.new(String.new(name), type == 1 ? true : (type == 0 ? false : nil), false)
+  end
+
+  def self.rewind(dir : Void*) : Nil
+    LibGarnetDir.rewind(dir)
+  end
+
+  def self.info(dir : Void*, path) : ::File::Info
+    ::File.info(path)
+  end
+
+  def self.close(dir : Void*, path) : Nil
+    raise ::File::Error.from_errno("Error closing directory", file: path) unless LibGarnetDir.close(dir) == 0
+  end
+end
+
 module Garnet::Web
   lib LibGarnetWeb
     fun malloc = garnet_web_malloc(size : LibC::SizeT) : Void*
