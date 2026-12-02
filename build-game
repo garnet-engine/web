@@ -49,6 +49,19 @@ name="$(basename "$entry" .cr)"
 title="${title:-$name}"
 mkdir -p "$work/src" "$out"
 
+# Runs a noisy build step quietly, logging to $work/logs/NAME.log; on
+# failure prints the log's tail so the cause shows up (in CI too).
+step() { # name command...
+  local log="$work/logs/$1.log"
+  shift
+  mkdir -p "$work/logs"
+  if ! "$@" >"$log" 2>&1; then
+    echo "build-game: $* failed; the end of $log:" >&2
+    tail -n 60 "$log" >&2
+    exit 1
+  fi
+}
+
 fetch() { # url dir
   if [[ ! -d "$work/src/$2" ]]; then
     curl -sfL "$1" | tar -xJ -C "$work/src" 2>/dev/null || curl -sfL "$1" | tar -xz -C "$work/src"
@@ -110,9 +123,9 @@ fi
 # PCRE2 for Crystal's Regex, without the JIT.
 fetch https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz pcre2-10.44
 if [[ ! -f "$work/pcre2/libpcre2-8.a" ]]; then
-  emcmake cmake -S "$work/src/pcre2-10.44" -B "$work/pcre2" -DCMAKE_BUILD_TYPE=Release -DPCRE2_SUPPORT_JIT=OFF \
-    -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF >/dev/null 2>&1
-  cmake --build "$work/pcre2" --parallel 6 >/dev/null
+  step pcre2-configure emcmake cmake -S "$work/src/pcre2-10.44" -B "$work/pcre2" -DCMAKE_BUILD_TYPE=Release \
+    -DPCRE2_SUPPORT_JIT=OFF -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
+  step pcre2-build cmake --build "$work/pcre2" --parallel 6
 fi
 
 # Audio (miniaudio's Web Audio backend) and Box2D bridges.
@@ -123,8 +136,9 @@ for lib in audio physics; do
   dir="$audio_dir"
   [[ "$lib" == physics ]] && dir="$physics_dir"
   if [[ ! -f "$work/$lib/libgarnet-$lib.a" || "$dir/native/bridge.c" -nt "$work/$lib/libgarnet-$lib.a" ]]; then
-    emcmake cmake -S "$dir/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release >/dev/null 2>&1
-    cmake --build "$work/$lib" --parallel 6 >/dev/null 2>&1
+    [[ -d "$dir/native" ]] || { echo "build-game: no $lib shard at $dir (set GARNET_WEB_$(echo "$lib" | tr a-z A-Z)_DIR)" >&2; exit 1; }
+    step "$lib-configure" emcmake cmake -S "$dir/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release
+    step "$lib-build" cmake --build "$work/$lib" --parallel 6
   fi
 done
 
