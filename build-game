@@ -129,12 +129,24 @@ if [[ ! -f "$work/pcre2/libpcre2-8.a" ]]; then
 fi
 
 # Audio (miniaudio's Web Audio backend) and Box2D bridges.
-audio_dir="${GARNET_WEB_AUDIO_DIR:-$root/audio}"
-physics_dir="${GARNET_WEB_PHYSICS_DIR:-$root/physics}"
-physics3d_dir="${GARNET_WEB_PHYSICS3D_DIR:-$root/physics3d}"
+# When garnet build drives this (GARNET_WEB_CRYSTAL_PATH is set), a shard
+# the game doesn't depend on has no *_DIR and its library is left out.
+native_dir() { # VARIABLE default
+  local value="${!1:-}"
+  if [[ -n "$value" ]]; then echo "$value"
+  elif [[ -z "${GARNET_WEB_CRYSTAL_PATH:-}" ]]; then echo "$2"
+  fi
+}
+audio_dir="$(native_dir GARNET_WEB_AUDIO_DIR "$root/audio")"
+physics_dir="$(native_dir GARNET_WEB_PHYSICS_DIR "$root/physics")"
+physics3d_dir="$(native_dir GARNET_WEB_PHYSICS3D_DIR "$root/physics3d")"
+native_libs=()
 for lib in audio physics; do
   dir="$audio_dir"
   [[ "$lib" == physics ]] && dir="$physics_dir"
+  [[ -n "$dir" ]] || continue
+  native_libs+=("$work/$lib/libgarnet-$lib.a")
+  [[ "$lib" == physics ]] && native_libs+=("$work/physics/vendor/box2d/src/libbox2d.a")
   if [[ ! -f "$work/$lib/libgarnet-$lib.a" || "$dir/native/bridge.c" -nt "$work/$lib/libgarnet-$lib.a" ]]; then
     [[ -d "$dir/native" ]] || { echo "build-game: no $lib shard at $dir (set GARNET_WEB_$(echo "$lib" | tr a-z A-Z)_DIR)" >&2; exit 1; }
     step "$lib-configure" emcmake cmake -S "$dir/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release
@@ -143,9 +155,12 @@ for lib in audio physics; do
 done
 
 # Rapier.
-rustup target add wasm32-unknown-emscripten >/dev/null 2>&1 || true
-cargo build --quiet --locked --release --target wasm32-unknown-emscripten \
-  --manifest-path "$physics3d_dir/native/Cargo.toml" --target-dir "$work/rapier"
+if [[ -n "$physics3d_dir" ]]; then
+  rustup target add wasm32-unknown-emscripten >/dev/null 2>&1 || true
+  cargo build --quiet --locked --release --target wasm32-unknown-emscripten \
+    --manifest-path "$physics3d_dir/native/Cargo.toml" --target-dir "$work/rapier"
+  native_libs+=("$work/rapier/wasm32-unknown-emscripten/release/libgarnet_physics3d.a")
+fi
 
 # --- Crystal ------------------------------------------------------------------
 # A prelude that keeps Boehm on wasm32 (the stock one uses gc/none there) and
@@ -204,8 +219,7 @@ crystal build "$entry" --cross-compile --target wasm32-unknown-wasi --prelude=ga
 sed "s|{{TITLE}}|$title|g" "$shell" > "$work/shell-$name.html"
 rm -f "$out/index.wasm"
 emcc "${emcc_flags[@]}" "$object.wasm" "$web/native/runtime.c" -I"$gc_source/include" \
-  "$work/audio/libgarnet-audio.a" "$work/physics/libgarnet-physics.a" "$work/physics/vendor/box2d/src/libbox2d.a" \
-  "$work/rapier/wasm32-unknown-emscripten/release/libgarnet_physics3d.a" \
+  ${native_libs[@]+"${native_libs[@]}"} \
   "$work/libharfbuzz.a" "$work/pcre2/libpcre2-8.a" "$gc_lib" \
   "$debug_cflag" "$trace_cflag" ${GARNET_WEB_CFLAGS:-} \
   -Wl,--wrap=sbrk -sBINARYEN_EXTRA_PASSES=--flatten,--spill-pointers,-O1 \
