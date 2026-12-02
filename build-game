@@ -14,6 +14,10 @@
 #
 # Environment: GARNET_WEB_GC_TRACE=1 / GARNET_WEB_GC_DEBUG=1 build diagnostic
 # variants (see web/native/runtime.c); GARNET_WEB_CFLAGS adds emcc flags.
+# `garnet build --target web` sets GARNET_WEB_CRYSTAL_PATH (the game's shard
+# sources) and GARNET_WEB_AUDIO_DIR, GARNET_WEB_PHYSICS_DIR and
+# GARNET_WEB_PHYSICS3D_DIR (where those shards are); without them the shards
+# beside web/ in the Garnet checkout are used.
 #
 # Needs Crystal, Emscripten (`brew install emscripten`), CMake, Rust and curl.
 # Serve OUTPUT_DIR over HTTP (python3 -m http.server -d OUTPUT_DIR 8000).
@@ -38,7 +42,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
-[[ $# -eq 2 ]] || { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ $# -eq 2 ]] || { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 entry="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 out="$2"
 name="$(basename "$entry" .cr)"
@@ -112,9 +116,14 @@ if [[ ! -f "$work/pcre2/libpcre2-8.a" ]]; then
 fi
 
 # Audio (miniaudio's Web Audio backend) and Box2D bridges.
+audio_dir="${GARNET_WEB_AUDIO_DIR:-$root/audio}"
+physics_dir="${GARNET_WEB_PHYSICS_DIR:-$root/physics}"
+physics3d_dir="${GARNET_WEB_PHYSICS3D_DIR:-$root/physics3d}"
 for lib in audio physics; do
-  if [[ ! -f "$work/$lib/libgarnet-$lib.a" || "$root/$lib/native/bridge.c" -nt "$work/$lib/libgarnet-$lib.a" ]]; then
-    emcmake cmake -S "$root/$lib/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release >/dev/null 2>&1
+  dir="$audio_dir"
+  [[ "$lib" == physics ]] && dir="$physics_dir"
+  if [[ ! -f "$work/$lib/libgarnet-$lib.a" || "$dir/native/bridge.c" -nt "$work/$lib/libgarnet-$lib.a" ]]; then
+    emcmake cmake -S "$dir/native" -B "$work/$lib" -DCMAKE_BUILD_TYPE=Release >/dev/null 2>&1
     cmake --build "$work/$lib" --parallel 6 >/dev/null 2>&1
   fi
 done
@@ -122,7 +131,7 @@ done
 # Rapier.
 rustup target add wasm32-unknown-emscripten >/dev/null 2>&1 || true
 cargo build --quiet --locked --release --target wasm32-unknown-emscripten \
-  --manifest-path "$root/physics3d/native/Cargo.toml" --target-dir "$work/rapier"
+  --manifest-path "$physics3d_dir/native/Cargo.toml" --target-dir "$work/rapier"
 
 # --- Crystal ------------------------------------------------------------------
 # A prelude that keeps Boehm on wasm32 (the stock one uses gc/none there) and
@@ -142,7 +151,11 @@ sed 's|^  Crystal::System::Random.random_bytes(@@seed.to_slice.to_unsafe_bytes)$
 grep -q "0xF000_0000_F000_0000_u64" "$work/prelude/crystal/hasher.cr" || { echo "Could not patch the hash seed" >&2; exit 1; }
 
 crystal_path="$work/prelude:$(crystal env CRYSTAL_PATH)"
-for shard in "$root"/*/src "$root"/ecs/lib/bisect/src; do crystal_path="$crystal_path:$shard"; done
+if [[ -n "${GARNET_WEB_CRYSTAL_PATH:-}" ]]; then
+  crystal_path="$crystal_path:$web/src:$GARNET_WEB_CRYSTAL_PATH"
+else
+  for shard in "$root"/*/src "$root"/ecs/lib/bisect/src; do crystal_path="$crystal_path:$shard"; done
+fi
 export CRYSTAL_PATH="$crystal_path"
 export CRYSTAL_CACHE_DIR="${CRYSTAL_CACHE_DIR:-${TMPDIR:-/tmp}/garnet-web-crystal}"
 
