@@ -3,7 +3,7 @@
 Builds Garnet games for web browsers: WebGL2 rendering through the OpenGL
 renderer's GLES path, Web Audio through miniaudio, the keyboard, and
 standard-mapped gamepads. Jeepney Jam is the first game to use it
-(`example-jeepney-jam/build-web`).
+(its `web` target: `garnet build --target web`).
 
 ## Building a game
 
