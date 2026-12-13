@@ -218,7 +218,7 @@ crystal build "$entry" --cross-compile --target wasm32-unknown-wasi --prelude=ga
 # stack around calls, so the conservative collector can see every root.
 sed "s|{{TITLE}}|$title|g" "$shell" > "$work/shell-$name.html"
 rm -f "$out/index.wasm"
-emcc "${emcc_flags[@]}" "$object.wasm" "$web/native/runtime.c" -I"$gc_source/include" \
+emcc "${emcc_flags[@]}" "$object.wasm" "$web/native/runtime.c" "$web/native/gamepad.c" -I"$gc_source/include" \
   ${native_libs[@]+"${native_libs[@]}"} \
   "$work/libharfbuzz.a" "$work/pcre2/libpcre2-8.a" "$gc_lib" \
   "$debug_cflag" "$trace_cflag" ${GARNET_WEB_CFLAGS:-} \
