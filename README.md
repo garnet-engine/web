@@ -41,9 +41,10 @@ Box2D, Rapier, HarfBuzz, PCRE2 and bdwgc), all built for Emscripten.
   `File.open` that Crystal 1.19's WASI event loop leaves unimplemented),
   runs the frame loop, and holds the Crystal side of the collector changes.
 - `native/runtime.c` is the C side.
-- Gamepads come from the browser Gamepad API: `runtime.c` maps a
-  "standard" pad onto GLFW's gamepad layout (`glfwGetGamepadState`), so
-  `GLFWHost#poll_gamepads` works unchanged. Emscripten's GLFW never reports
+- `native/gamepad.c` maps the browser's "standard" gamepads onto GLFW's
+  layout. `glfwGetGamepadName` returns the browser's controller ID so
+  `GLFWHost#poll_gamepads` can identify each device. Name and state queries
+  both ignore disconnected and unmapped pads. Emscripten's GLFW never reports
   window focus, so on the web `GLFWHost#focused?` asks the page and
   `#on_focus` fires from `#poll_events` when the tab gains or loses focus.
   Browsers only expose a pad after a button is pressed while the page has

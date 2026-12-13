@@ -24,3 +24,10 @@ jobs:
         run: |
           bash -n build-game
           crystal eval 'require "compiler/crystal/syntax"; Dir.glob("src/**/*.cr").sort.each { |f| Crystal::Parser.parse(File.read(f)) }'
+
+      - name: Check browser gamepad names and input mapping
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends emscripten
+          emcc native/gamepad.c spec/gamepad_spec.c -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -o "$RUNNER_TEMP/gamepad.js"
+          node "$RUNNER_TEMP/gamepad.js"
