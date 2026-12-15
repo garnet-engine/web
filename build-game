@@ -128,6 +128,60 @@ if [[ ! -f "$work/pcre2/libpcre2-8.a" ]]; then
   step pcre2-build cmake --build "$work/pcre2" --parallel 6
 fi
 
+# libunibreak & FriBidi for garnet-text-layout (garnet-ui).
+fetch https://github.com/adah1972/libunibreak/releases/download/libunibreak_6_1/libunibreak-6.1.tar.gz libunibreak-6.1
+if [[ ! -f "$work/libunibreak.a" ]]; then
+  mkdir -p "$work/unibreak"
+  ub_objs=()
+  for src in "$work/src/libunibreak-6.1/src"/{unibreakbase,unibreakdef,linebreak,linebreakdata,linebreakdef,eastasianwidthdef,emojidef,graphemebreak,graphemebreakdata,wordbreak,wordbreakdata}.c; do
+    [[ -f "$src" ]] || continue
+    obj="$work/unibreak/$(basename "$src" .c).o"
+    ub_objs+=("$obj")
+    emcc -O2 -I"$work/src/libunibreak-6.1/src" -c "$src" -o "$obj"
+  done
+  emar rcs "$work/libunibreak.a" "${ub_objs[@]}"
+fi
+
+fetch https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz fribidi-1.0.16
+if [[ ! -f "$work/libfribidi.a" ]]; then
+  mkdir -p "$work/fribidi"
+  fb_src="$work/src/fribidi-1.0.16"
+  cat > "$work/fribidi/config.h" <<'EOF'
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_STRINGS_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDINT_H 1
+#define STDC_HEADERS 1
+#define HAVE_STRINGIZE 1
+#define FRIBIDI_SIZEOF_INT 4
+#define SIZEOF_INT 4
+EOF
+  cat > "$work/fribidi/fribidi-config.h" <<'EOF'
+#ifndef FRIBIDI_CONFIG_H
+#define FRIBIDI_CONFIG_H
+#define FRIBIDI "fribidi"
+#define FRIBIDI_NAME "GNU FriBidi"
+#define FRIBIDI_BUGREPORT "https://github.com/fribidi/fribidi/issues"
+#define FRIBIDI_VERSION "1.0.16"
+#define FRIBIDI_MAJOR_VERSION 1
+#define FRIBIDI_MINOR_VERSION 0
+#define FRIBIDI_MICRO_VERSION 16
+#define FRIBIDI_INTERFACE_VERSION 4
+#define FRIBIDI_INTERFACE_VERSION_STRING "4"
+#define FRIBIDI_SIZEOF_INT 4
+#define FRIBIDI_ENTRY
+#endif
+EOF
+  fb_objs=()
+  for src in "$fb_src/lib"/*.c; do
+    obj="$work/fribidi/$(basename "$src" .c).o"
+    fb_objs+=("$obj")
+    emcc -O2 -DHAVE_CONFIG_H -DFRIBIDI_LIB_STATIC -I"$work/fribidi" -I"$fb_src/lib" -I"$fb_src/gen.tab" -c "$src" -o "$obj"
+  done
+  emar rcs "$work/libfribidi.a" "${fb_objs[@]}"
+fi
+
 # Audio (miniaudio's Web Audio backend) and Box2D bridges.
 # When garnet build drives this (GARNET_WEB_CRYSTAL_PATH is set), a shard
 # the game doesn't depend on has no *_DIR and its library is left out.
@@ -140,6 +194,7 @@ native_dir() { # VARIABLE default
 audio_dir="$(native_dir GARNET_WEB_AUDIO_DIR "$root/audio")"
 physics_dir="$(native_dir GARNET_WEB_PHYSICS_DIR "$root/physics")"
 physics3d_dir="$(native_dir GARNET_WEB_PHYSICS3D_DIR "$root/physics3d")"
+layout_dir="$(native_dir GARNET_WEB_LAYOUT_DIR "$root/layout")"
 native_libs=()
 for lib in audio physics; do
   dir="$audio_dir"
@@ -153,6 +208,26 @@ for lib in audio physics; do
     step "$lib-build" cmake --build "$work/$lib" --parallel 6
   fi
 done
+
+# Yoga layout engine (garnet-layout).
+if [[ -n "$layout_dir" ]]; then
+  [[ -d "$layout_dir/native" ]] || { echo "build-game: no layout shard at $layout_dir (set GARNET_WEB_LAYOUT_DIR)" >&2; exit 1; }
+  layout_lib="$work/layout/libgarnet-yoga.a"
+  native_libs+=("$layout_lib")
+  if [[ ! -f "$layout_lib" || "$layout_dir/native/bridge.cpp" -nt "$layout_lib" ]]; then
+    mkdir -p "$work/layout/obj"
+    layout_objs=()
+    while IFS= read -r src; do
+      rel="${src#"$layout_dir/native/"}"
+      obj="$work/layout/obj/${rel//\//_}.o"
+      layout_objs+=("$obj")
+      if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+        em++ -O2 -std=c++20 -fno-exceptions -fno-rtti -I"$layout_dir/native/vendor" -c "$src" -o "$obj"
+      fi
+    done < <(find "$layout_dir/native/vendor/yoga" -name '*.cpp' | sort; echo "$layout_dir/native/bridge.cpp")
+    emar rcs "$layout_lib" "${layout_objs[@]}"
+  fi
+fi
 
 # Rapier.
 if [[ -n "$physics3d_dir" ]]; then
@@ -220,8 +295,8 @@ sed "s|{{TITLE}}|$title|g" "$shell" > "$work/shell-$name.html"
 rm -f "$out/index.wasm"
 emcc "${emcc_flags[@]}" "$object.wasm" "$web/native/runtime.c" "$web/native/gamepad.c" -I"$gc_source/include" \
   ${native_libs[@]+"${native_libs[@]}"} \
-  "$work/libharfbuzz.a" "$work/pcre2/libpcre2-8.a" "$gc_lib" \
-  "$debug_cflag" "$trace_cflag" ${GARNET_WEB_CFLAGS:-} \
+  "$work/libharfbuzz.a" "$work/libunibreak.a" "$work/libfribidi.a" "$work/pcre2/libpcre2-8.a" "$gc_lib" \
+  "$debug_cflag" "$trace_cflag" ${GARNET_WEB_CFLAGS:-} -sDEFAULT_TO_CXX \
   -Wl,--wrap=sbrk -sBINARYEN_EXTRA_PASSES=--flatten,--spill-pointers,-O1 \
   -sUSE_GLFW=3 -sUSE_ZLIB=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sGL_ENABLE_GET_PROC_ADDRESS \
   -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=256MB -sMAXIMUM_MEMORY=3008MB -sSTACK_SIZE=16MB -sENVIRONMENT=web \
